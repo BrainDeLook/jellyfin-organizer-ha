@@ -6,7 +6,6 @@ import json
 from organizer import title_key
 
 
-MISSING_SEASON = "Сезон не указан. В плане предложен сезон 01"
 MISSING_YEAR = "Год фильма не определился"
 
 
@@ -26,9 +25,9 @@ def tmdb_request(token, endpoint, params):
 
 
 def unplaced_episodes(release):
-    if release.kind == "show" and release.warnings == (MISSING_SEASON,):
+    if release.kind == "show" and not release.warnings:
         episodes = [entry.name for entry in release.entries if not entry.extra]
-        if all(name.season_inferred for name in episodes):
+        if all(name.season is None for name in episodes):
             return tuple(sorted(e for name in episodes for e in name.episodes))
     return ()
 

@@ -63,7 +63,6 @@ class Name:
     episodes: tuple[int, ...]
     explicit: bool
     season_conflict: bool = False
-    season_inferred: bool = False
 
 
 @dataclass(frozen=True)
@@ -130,7 +129,7 @@ def parse_name(value, is_file=True):
     episode_matches = list(EPISODE.finditer(stripped))
     match = episode_matches[0] if episode_matches else None
     tech = TECH.search(stripped)
-    guess = guessit(value, {"excludes": ["country"], "single_value": False})
+    guess = guessit(value, {"excludes": ["country"], "single_value": False, "episode_prefer_number": True})
     guessed_title = guess.get("title", "")
     if isinstance(guessed_title, list):
         guessed_title = guessed_title[0]
@@ -142,7 +141,6 @@ def parse_name(value, is_file=True):
     year_match = next((m for m in YEAR.finditer(stripped[:stop]) if int(m[0]) == year and m.start()), None)
     if year_match:
         stop = year_match.start()
-    season_guess = guess.get("season")
     episode_tag = EPISODE_TAG.search(stripped, 0, metadata_end) if is_file and not match else None
     if episode_tag:
         season_tags = [*SEASON_TAG.finditer(stripped, 0, episode_tag.start()),
@@ -176,8 +174,7 @@ def parse_name(value, is_file=True):
         first = int(match[2] or match[4])
         episodes = tuple(episodes) if episodes and episodes[0] == first else (first,)
     else:
-        season = marker_number(season_tag) if season_tag else (
-            season_guess if episodes and type(season_guess) is int and 0 <= season_guess <= 999 else None)
+        season = marker_number(season_tag) if season_tag else None
     bare_number = re.fullmatch(r"\d{1,3}(?:v\d+)?", stem, re.I)
     numbered = next((m for m in NUMBERED.finditer(stripped[:stop].rstrip()) if m.start() or m[1] or bare_number), None)
     if not episodes and numbered and is_file:
@@ -199,6 +196,8 @@ def parse_name(value, is_file=True):
     prefix = stripped[:stop].strip(" ._-[]()")
     if standalone_season or (is_file and episodes and (not prefix or bare_number)):
         title = ""
+    elif episodes and not (match or season_tag or numbered) and stop == metadata_end and guessed_title:
+        title = clean_title(guessed_title)
     elif prefix and (stop < len(stripped) or match):
         title = clean_title(re.split(r"\s+[|=]\s+", prefix, maxsplit=1)[0].replace(".", " "))
     elif guessed_title:
@@ -397,19 +396,12 @@ def releases_in(root):
             for path, name in group:
                 parent_season = SEASON.fullmatch(path.parent.name)
                 season = name.season
-                season_inferred = False
                 if name.episodes:
                     from_folder = marker_number(parent_season) if parent_season else folder_name.season
                     if season is not None and from_folder is not None and season != from_folder:
                         warnings.append("Номер сезона в имени отличается от папки")
-                    if season is not None and from_folder is None and not name.explicit:
-                        warnings.append("Сезон выведен из неявного номера серии")
                     if season is None:
                         season = from_folder
-                    if season is None:
-                        warnings.append("Сезон не указан. В плане предложен сезон 01")
-                        season = 1
-                        season_inferred = True
                 elif kind == "show":
                     warnings.append("Есть видео без номера серии")
                 if BROKEN.search(path.name):
@@ -417,7 +409,7 @@ def releases_in(root):
                 tracks = tuple(sorted(matches[path], key=lambda t: str(t.path).casefold()))
                 if len({(t.kind, t.name.casefold(), t.language, t.forced, t.path.suffix.lower()) for t in tracks}) != len(tracks):
                     warnings.append("Найдены дорожки с одинаковыми названиями")
-                entries.append(Entry(path, replace(name, season=season, season_inferred=season_inferred), tracks))
+                entries.append(Entry(path, replace(name, season=season), tracks))
             entries.sort(key=lambda item: (item.name.season or 0, item.name.episodes or (99999,), item.source.name.casefold()))
             if len(groups) == 1:
                 for path in extras.get(folder, []):
@@ -455,16 +447,23 @@ def jobs_for(release, movies, shows, embed, override=None):
         else:
             season = override.get("season", entry.name.season)
             episodes = (override["first"] + episode_index,) if "first" in override else entry.name.episodes
-            if season is None or not episodes:
-                raise ValueError("Укажи сезон и номер первой серии.")
+            if not episodes:
+                raise ValueError("Укажи номер первой серии.")
             if episodes[-1] > 9999:
                 raise ValueError("Номер серии превышает 9999.")
             if len(episodes) > 1 and tuple(range(episodes[0], episodes[-1] + 1)) != episodes:
                 raise ValueError("Серии в одном файле должны идти подряд.")
-            episode = f"S{season:02d}E{episodes[0]:02d}"
-            if len(episodes) > 1:
-                episode += f"-E{episodes[-1]:02d}"
-            target = root / f"Season {season:02d}" / f"{album} - {episode}{extension}"
+            if season is None:
+                # Jellyfin can split a bare 103 into season 1, episode 03.
+                episode = f"EP{episodes[0]:02d}"
+                if len(episodes) > 1:
+                    episode += f" (Episode {episodes[0]:02d}-{episodes[-1]:02d})"
+                target = root / f"Episode - {episode}{extension}"
+            else:
+                episode = f"S{season:02d}E{episodes[0]:02d}"
+                if len(episodes) > 1:
+                    episode += f"-E{episodes[-1]:02d}"
+                target = root / f"Season {season:02d}" / f"{album} - {episode}{extension}"
             episode_index += 1
         jobs.append(Job(entry, target))
     targets = [str(j.target).casefold() for j in jobs]

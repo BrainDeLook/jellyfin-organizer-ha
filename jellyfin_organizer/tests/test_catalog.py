@@ -75,3 +75,25 @@ class CatalogTests(TestCase):
                 app.scan(automatic=True)
                 attempt.assert_called_once()
             self.assertFalse(app.auto_failed)
+
+    def test_startup_scan_auto_imports_without_a_season_and_cleans_cache(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            inbox, movies, shows = (root / name for name in ("Cache", "Movies", "Shows"))
+            release = inbox / "Series"
+            release.mkdir(parents=True)
+            movies.mkdir()
+            shows.mkdir()
+            (release / "Series.103.1080p.mkv").write_bytes(b"video")
+            (release / "Series [104].mkv").write_bytes(b"video")
+            config = Config((inbox,), movies, shows, 60, 0, True, True, "", False, "", "",
+                            cleanup_inputs=(inbox,), cleanup_whole_release=True)
+            app = Organizer(config, root)
+            with patch("media.probe", return_value={"streams": [{"codec_type": "video"}]}):
+                app.scan(automatic=True)
+            card, = app.cards.values()
+            self.assertTrue(card.imported)
+            self.assertIn("Сезон не определён", render(app))
+            self.assertEqual(sorted(path.name for path in (shows / "Series").iterdir()),
+                             ["Episode - EP103.mkv", "Episode - EP104.mkv"])
+            self.assertFalse(release.exists())

@@ -33,6 +33,8 @@ class NameTests(unittest.TestCase):
             "Movie TV-4 (2020).mkv": ("Movie TV-4", 2020, None, ()),
             "Star Trek 4 2018.mkv": ("Star Trek 4", 2018, None, ()),
             "Anime TV-2024 01.mkv": ("Anime TV", 2024, None, (1,)),
+            "Anime [103].mkv": ("Anime", None, None, (103,)),
+            "Anime.103.1080p.mkv": ("Anime", None, None, (103,)),
         }
         for filename, expected in examples.items():
             with self.subTest(filename=filename):
@@ -65,18 +67,22 @@ class NameTests(unittest.TestCase):
             release, = releases_in(root)
             self.assertIn("В одном имени указаны разные сезоны", release.warnings)
             self.assertIn("Номер сезона в имени отличается от папки", release.warnings)
-            self.assertFalse(release.entries[0].name.season_inferred)
             self.assertTrue(parse_name("Anime S02E01 + S03E01.mkv").season_conflict)
 
-    def test_unmarked_numbers_stay_in_review(self):
+    def test_unmarked_numbers_go_to_the_show_root(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             folder = root / "Anime"
             folder.mkdir()
-            (folder / "[Group] Anime - 101 [1080p].mkv").write_bytes(b"dummy")
+            for filename in ("[Group] Anime - 101 [1080p].mkv", "Anime Episode 102-103.mkv"):
+                (folder / filename).write_bytes(b"dummy")
             release, = releases_in(root)
-            self.assertIn("Сезон не указан. В плане предложен сезон 01", release.warnings)
-            self.assertTrue(release.entries[0].name.season_inferred)
+            self.assertEqual(release.warnings, ())
+            jobs = jobs_for(release, root / "Movies", root / "Shows", True)
+            self.assertEqual([job.target.relative_to(root / "Shows" / "Anime").as_posix() for job in jobs],
+                             ["Episode - EP101.mkv", "Episode - EP102 (Episode 102-103).mkv"])
+            jobs = jobs_for(release, root / "Movies", root / "Shows", True, {"season": 3})
+            self.assertEqual([job.target.name for job in jobs], ["Anime - S03E101.mkv", "Anime - S03E102-E103.mkv"])
 
     def test_pack_and_sidecars(self):
         with TemporaryDirectory() as temporary:

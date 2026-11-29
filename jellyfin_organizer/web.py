@@ -174,6 +174,7 @@ class Organizer:
 
     def resolve_release(self, release, now):
         episodes = unplaced_episodes(release)
+        fallback = "Сезон не определён. Серии будут в папке сериала." if episodes else ""
         if self.anime_mappings is not None and episodes:
             entries = tuple(entry for entry in release.entries if not entry.extra)
             try:
@@ -185,10 +186,8 @@ class Organizer:
             if placement is not None:
                 return apply_catalog(release, placement.season, placement.episodes), "Сезон подтверждён базой AniBridge."
         query = catalog_query(release, episodes)
-        if query is None:
-            return release, ""
-        if not self.config.tmdb_read_token:
-            return release, ""
+        if query is None or not self.config.tmdb_read_token:
+            return release, fallback
         checked = self.catalog_results.get(query)
         if (checked is None or now >= checked[0]) and now >= self.catalog_next_request:
             self.catalog_next_request = now + max(15, self.config.interval)
@@ -204,7 +203,7 @@ class Organizer:
                 self.catalog_results[query] = checked
                 self.metadata_notice = ""
         if checked is None or now >= checked[0] or checked[1] is None:
-            return release, ""
+            return release, fallback
         return apply_catalog(release, checked[1]), "Данные подтверждены каталогом TMDB."
 
     def import_failure(self, card, stamp, exc):

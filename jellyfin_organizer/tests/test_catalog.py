@@ -34,7 +34,7 @@ class CatalogTests(TestCase):
         with TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             inbox, movies, shows = (root / name for name in ("Cache", "Movies", "Shows"))
-            release = inbox / "Shield [anidb2-18439]"
+            release = inbox / "Shield"
             release.mkdir(parents=True)
             movies.mkdir()
             shows.mkdir()
@@ -42,6 +42,9 @@ class CatalogTests(TestCase):
                 (release / f"Shield - {number:02d}.mkv").write_bytes(b"video")
             mapping = root / "mapping.json"
             mapping.write_text('{"anidb:18439:R":{"tmdb_show:83095:s4":{"1-3":"3-5"}}}', encoding="utf-8")
+            (root / "anime-titles.json").write_text(
+                '{"data":[{"title":"Another name","synonyms":["Shield"],"sources":["https://anidb.net/anime/18439"]}]}',
+                encoding="utf-8")
             config = Config((inbox,), movies, shows, 60, 0, True, True, "", False, "", "",
                             anibridge_mappings=mapping)
             app = Organizer(config, root)

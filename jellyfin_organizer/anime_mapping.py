@@ -4,9 +4,12 @@ import json
 from pathlib import Path
 import re
 
+from organizer import title_key
+
 
 ANIDB_TAG = re.compile(r"[\[{(]anidb(?:2|id)?[ ._:-]+([1-9]\d{0,8})[\]})]", re.I)
 ANIDB_SOURCE = re.compile(r"anidb:([1-9]\d{0,8}):R")
+ANIDB_URL = re.compile(r"https://anidb.net/anime/([1-9]\d{0,8})/?")
 TMDB_DESTINATION = re.compile(r"tmdb_show:([1-9]\d{0,8}):s(\d{1,3})")
 EPISODE_RANGE = re.compile(r"([1-9]\d{0,3})(?:-(\d{0,4}))?")
 
@@ -75,15 +78,39 @@ def load_anime_mappings(path: Path) -> AnimeMappings:
     return mappings
 
 
+def load_anime_titles(path: Path) -> dict[str, set[int | None]]:
+    catalog = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(catalog, dict) or not isinstance(catalog.get("data"), list):
+        raise ValueError("База названий аниме должна содержать массив data.")
+    index = {}
+    for row in catalog["data"]:
+        if not isinstance(row, dict) or not isinstance(row.get("sources"), list):
+            continue
+        ids = {int(match[1]) for url in row["sources"] if isinstance(url, str)
+               and (match := ANIDB_URL.fullmatch(url))}
+        synonyms = row.get("synonyms", [])
+        for title in (row.get("title"), *(synonyms if isinstance(synonyms, list) else ())):
+            if isinstance(title, str) and (key := title_key(title)):
+                index.setdefault(key, set()).update(ids or {None})
+    if not index:
+        raise ValueError("В базе нет названий аниме.")
+    return index
+
+
 def lookup_anime_episodes(mappings: AnimeMappings, folder: str, filenames: Iterable[str],
-                          episodes: Iterable[int]) -> AnimePlacement | None:
+                          episodes: Iterable[int], *, title_ids: Iterable[int | None] = ()) -> AnimePlacement | None:
     folder_ids = ANIDB_TAG.findall(folder)
     file_ids = [ANIDB_TAG.findall(name) for name in filenames]
     ids = {int(value) for tags in (folder_ids, *file_ids) for value in tags}
     if len(ids) > 1:
         raise AnimeMappingConflict("В папке и именах файлов указаны разные идентификаторы AniDB.")
-    if not ids or (not folder_ids and any(not tags for tags in file_ids)):
+    if ids and not folder_ids and any(not tags for tags in file_ids):
         return None
+    if not ids:
+        candidates = set(title_ids)
+        if len(candidates) != 1 or None in candidates:
+            return None
+        ids = candidates
 
     anidb_id = ids.pop()
     rows = mappings.get(anidb_id, ())

@@ -14,10 +14,10 @@ import subprocess
 import threading
 import time
 
-from anime_mapping import AnimeMappingConflict, load_anime_mappings, lookup_anime_episodes
+from anime_mapping import AnimeMappingConflict, load_anime_mappings, load_anime_titles, lookup_anime_episodes
 from catalog import NoRedirect, apply_catalog, catalog_query, resolve_catalog, unplaced_episodes
 from media import cleanup_pending, import_jobs
-from organizer import InputChanged, Job, Release, clean_title, jobs_for, release_activity_stamp, release_stamp, releases_in
+from organizer import InputChanged, Job, Release, clean_title, jobs_for, release_activity_stamp, release_stamp, releases_in, title_key
 
 
 @dataclass
@@ -151,6 +151,7 @@ class Organizer:
         self.setup_error = setup_error
         self.nonce = secrets.token_urlsafe(32)
         self.anime_mappings = None
+        self.anime_titles = {}
         self.metadata_notice = ""
         self.catalog_results = {}
         self.catalog_next_request = 0.0
@@ -159,6 +160,13 @@ class Organizer:
                 self.anime_mappings = load_anime_mappings(config.anibridge_mappings)
             except (OSError, ValueError) as exc:
                 self.metadata_notice = f"База AniBridge недоступна: {exc}"
+            else:
+                titles = config.anibridge_mappings.with_name("anime-titles.json")
+                if titles.is_file():
+                    try:
+                        self.anime_titles = load_anime_titles(titles)
+                    except (OSError, ValueError) as exc:
+                        self.metadata_notice = f"База названий аниме недоступна: {exc}"
 
     def report(self, message):
         self.notice = message
@@ -171,7 +179,7 @@ class Organizer:
             try:
                 placement = lookup_anime_episodes(self.anime_mappings, release.folder.name,
                                                   (entry.source.name for entry in entries),
-                                                  episodes)
+                                                  episodes, title_ids=self.anime_titles.get(title_key(release.title), ()))
             except AnimeMappingConflict:
                 return replace(release, warnings=(*release.warnings, "Найдено несколько несовместимых сопоставлений AniBridge.")), ""
             if placement is not None:

@@ -1,5 +1,6 @@
 from dataclasses import replace
 from urllib.parse import urlencode
+from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import json
 
@@ -37,6 +38,82 @@ def catalog_query(release, episodes):
         return release.kind, release.title, release.year, ()
     if episodes and episodes == tuple(range(1, len(episodes) + 1)):
         return release.kind, release.title, release.year, episodes
+    return None
+
+
+def kinoapi_rows(token, endpoint, params):
+    request = Request("https://kinoapi.lampac.dev/api/v1/" + endpoint + "?" + urlencode(params),
+                      headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
+    try:
+        with build_opener(NoRedirect()).open(request, timeout=4) as response:
+            data = json.loads(response.read(2_000_000))
+    except HTTPError as exc:
+        if exc.code == 404:
+            return []
+        raise
+    meta = data.get("meta", {}) if isinstance(data, dict) else {}
+    rows = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows) or not isinstance(meta, dict):
+        raise ValueError("KinoAPI вернул ответ неизвестного формата.")
+    if meta.get("hasNext") or (type(meta.get("count")) is int and meta["count"] > len(rows)):
+        return []
+    return rows
+
+
+def resolve_kinoapi(token, query):
+    kind, title, year, episodes, anidb_id = query
+    if anidb_id is not None:
+        rows = kinoapi_rows(token, f"anime/mappings/by/anidb/{anidb_id}/episodes", {})
+        choices = {field: {episode: set() for episode in episodes} for field in ("episode", "absolute")}
+        for row in rows:
+            source = row.get("anidb")
+            if not isinstance(source, dict) or type(source.get("id")) is not int or source["id"] != anidb_id:
+                continue
+            season, target = row.get("season_number"), row.get("tmdb_episode_number")
+            placement = (season, target) if (type(season) is int and type(target) is int
+                                             and 1 <= season <= 999 and 1 <= target <= 9999) else (None, None)
+            for field, numbers in choices.items():
+                number = source.get(field)
+                if type(number) is int and number in numbers:
+                    numbers[number].add(placement)
+        if not episodes or not any(all(numbers.values()) for numbers in choices.values()):
+            return None
+        combined = {number: choices["episode"][number] | choices["absolute"][number] for number in episodes}
+        if any(len(options) != 1 for options in combined.values()):
+            return None
+        mapped = {number: options.pop() for number, options in combined.items()}
+        seasons = {season for season, _ in mapped.values()}
+        if len(seasons) == 1 and None not in seasons and len(set(mapped.values())) == len(mapped):
+            return seasons.pop(), {number: target for number, (_, target) in mapped.items()}
+        return None
+
+    media_type = "movie" if kind == "movie" else "tv"
+    params = {"q": title, "type": media_type, "exact": "true", "view": "compact", "limit": 50}
+    if year is not None:
+        params["year"] = year
+    candidates = []
+    for row in kinoapi_rows(token, "titles/search", params):
+        names, ids, release = row.get("title"), row.get("id"), row.get("release")
+        if row.get("type") != media_type or not all(isinstance(obj, dict) for obj in (names, ids, release)):
+            continue
+        identifier, found_year = ids.get("tmdb"), release.get("year")
+        if ((year is None or year == found_year)
+                and any(isinstance(name, str) and title_key(name) == title_key(title) for name in names.values())):
+            candidates.append((identifier if type(identifier) is int and identifier > 0 else None,
+                               found_year if type(found_year) is int and 1880 <= found_year <= 2099 else None))
+    if len(candidates) != 1:
+        return None
+    identifier, found_year = candidates.pop()
+    if kind == "movie":
+        return (found_year, None) if found_year is not None else None
+    if identifier is None or episodes != tuple(range(1, len(episodes) + 1)):
+        return None
+    seasons = kinoapi_rows(token, f"tv/by/tmdb/{identifier}/seasons", {"view": "compact"})
+    regular = [row for row in seasons if row.get("season_number") != 0]
+    if (len(regular) == 1 and type(regular[0].get("season_number")) is int
+            and regular[0]["season_number"] == 1 and type(regular[0].get("episode_count")) is int
+            and regular[0]["episode_count"] == len(episodes)):
+        return 1, None
     return None
 
 

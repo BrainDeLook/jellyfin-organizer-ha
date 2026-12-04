@@ -3,11 +3,72 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from catalog import resolve_catalog
+from catalog import resolve_catalog, resolve_kinoapi
 from web import Config, Organizer, render
 
 
 class CatalogTests(TestCase):
+    @patch("catalog.kinoapi_rows")
+    def test_kinoapi_requires_unique_title_and_full_single_season(self, request):
+        film = {"id": {"tmdb": 550}, "type": "movie", "title": {"ru": "Бойцовский клуб"},
+                "release": {"year": 1999}}
+        query = ("movie", "Бойцовский клуб", None, (), None)
+        request.return_value = [film]
+        self.assertEqual(resolve_kinoapi("key", query), (1999, None))
+        request.return_value = [film, {**film, "id": {"tmdb": 999}}]
+        self.assertIsNone(resolve_kinoapi("key", query))
+        show = {"id": {"tmdb": 70883}, "type": "tv", "title": {"en": "Love Tyrant"},
+                "release": {"year": 2017}}
+        season = {"season_number": 1, "episode_count": 3}
+        query = ("show", "Love Tyrant", 2017, (1, 2, 3), None)
+        request.side_effect = [[show], [season], [show], [season, {"season_number": 2, "episode_count": 3}]]
+        self.assertEqual(resolve_kinoapi("key", query), (1, None))
+        self.assertIsNone(resolve_kinoapi("key", query))
+
+    @patch("catalog.kinoapi_rows")
+    def test_kinoapi_anidb_offset_and_conflicting_rows(self, request):
+        rows = [
+            {"season_number": 4, "tmdb_episode_number": 7, "anidb": {"id": 18439, "episode": 1}},
+            {"season_number": 4, "tmdb_episode_number": 8, "anidb": {"id": 18439, "episode": 2}},
+        ]
+        query = ("show", "Example", None, (1, 2), 18439)
+        request.return_value = rows
+        self.assertEqual(resolve_kinoapi("key", query), (4, {1: 7, 2: 8}))
+        request.return_value = rows + [{**rows[1], "season_number": 5}]
+        self.assertIsNone(resolve_kinoapi("key", query))
+        request.return_value = rows[:1]
+        self.assertIsNone(resolve_kinoapi("key", query))
+        request.return_value = [
+            {**rows[0], "anidb": {"id": 18439, "absolute": 101}},
+            {**rows[1], "anidb": {"id": 18439, "absolute": 102}},
+        ]
+        self.assertEqual(resolve_kinoapi("key", ("show", "Example", None, (101, 102), 18439)),
+                         (4, {101: 7, 102: 8}))
+
+    @patch("media.probe", return_value={"streams": [{"codec_type": "video"}]})
+    @patch("web.resolve_kinoapi")
+    def test_auto_import_uses_kinoapi_and_continues_on_outage(self, kinoapi, probe):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            inbox, movies, shows = (root / name for name in ("Cache", "Movies", "Shows"))
+            for directory in inbox, movies, shows:
+                directory.mkdir()
+            (inbox / "Moon.mkv").write_bytes(b"video")
+            show = inbox / "Series"
+            show.mkdir()
+            (show / "Series Episode 01.mkv").write_bytes(b"video")
+            def lookup(token, query):
+                if query[0] == "movie":
+                    return 2009, None
+                raise TimeoutError("network timeout")
+            kinoapi.side_effect = lookup
+            config = Config((inbox,), movies, shows, 60, 0, True, True, "", False, "", "", kinoapi_key="test-key")
+            app = Organizer(config, root)
+            app.scan(automatic=True)
+            self.assertTrue((movies / "Moon (2009)" / "Moon (2009).mkv").is_file())
+            self.assertTrue((shows / "Series" / "Episode - EP01.mkv").is_file())
+            self.assertIn("KinoAPI недоступен", render(app))
+
     @patch("catalog.tmdb_request")
     def test_only_one_exact_movie_match_supplies_year(self, request):
         request.return_value = {"total_pages": 1, "results": [

@@ -1,5 +1,5 @@
 name: Jellyfin Organizer
-version: "0.1.6"
+version: "0.1.7"
 slug: jellyfin_organizer
 description: "Подготовка фильмов, сериалов, озвучек и субтитров для Jellyfin"
 image: ghcr.io/braindelook/jellyfin-organizer-ha
@@ -34,6 +34,7 @@ options:
   tokenclub_model: ""
   tokenclub_api_key: ""
   tmdb_read_token: ""
+  kinoapi_key: ""
   anibridge_mappings: ""
 schema:
   input_folders:
@@ -53,4 +54,5 @@ schema:
   tokenclub_model: str
   tokenclub_api_key: password
   tmdb_read_token: password
+  kinoapi_key: password
   anibridge_mappings: str

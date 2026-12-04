@@ -97,8 +97,8 @@ def load_anime_titles(path: Path) -> dict[str, set[int | None]]:
     return index
 
 
-def lookup_anime_episodes(mappings: AnimeMappings, folder: str, filenames: Iterable[str],
-                          episodes: Iterable[int], *, title_ids: Iterable[int | None] = ()) -> AnimePlacement | None:
+def release_anidb_id(folder: str, filenames: Iterable[str],
+                    title_ids: Iterable[int | None] = ()) -> int | None:
     folder_ids = ANIDB_TAG.findall(folder)
     file_ids = [ANIDB_TAG.findall(name) for name in filenames]
     ids = {int(value) for tags in (folder_ids, *file_ids) for value in tags}
@@ -112,7 +112,14 @@ def lookup_anime_episodes(mappings: AnimeMappings, folder: str, filenames: Itera
             return None
         ids = candidates
 
-    anidb_id = ids.pop()
+    return ids.pop()
+
+
+def lookup_anime_episodes(mappings: AnimeMappings, folder: str, filenames: Iterable[str],
+                          episodes: Iterable[int], *, title_ids: Iterable[int | None] = ()) -> AnimePlacement | None:
+    anidb_id = release_anidb_id(folder, filenames, title_ids)
+    if anidb_id is None:
+        return None
     rows = mappings.get(anidb_id, ())
     numbers = set(episodes)
     if not rows or not numbers:

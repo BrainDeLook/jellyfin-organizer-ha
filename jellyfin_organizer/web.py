@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Empty, Full, Queue
 from urllib.parse import parse_qs, urlsplit
+from urllib.error import HTTPError
 from urllib.request import Request, build_opener
 import argparse
 import json
@@ -14,8 +15,8 @@ import subprocess
 import threading
 import time
 
-from anime_mapping import AnimeMappingConflict, load_anime_mappings, load_anime_titles, lookup_anime_episodes
-from catalog import NoRedirect, apply_catalog, catalog_query, resolve_catalog, unplaced_episodes
+from anime_mapping import AnimeMappingConflict, load_anime_mappings, load_anime_titles, lookup_anime_episodes, release_anidb_id
+from catalog import MISSING_YEAR, NoRedirect, apply_catalog, catalog_query, resolve_catalog, resolve_kinoapi, unplaced_episodes
 from media import cleanup_pending, import_jobs
 from organizer import InputChanged, Job, Release, clean_title, jobs_for, release_activity_stamp, release_stamp, releases_in, title_key
 
@@ -38,6 +39,7 @@ class Config:
     cleanup_whole_release: bool = False
     tmdb_read_token: str = ""
     anibridge_mappings: Path | None = None
+    kinoapi_key: str = ""
 
 
 def load_config(options, local=False):
@@ -64,7 +66,8 @@ def load_config(options, local=False):
                   options["keep_original_audio_default"], options["tokenclub_model"].strip(),
                   options["tokenclub_api_key"].strip(), options.get("tokenclub_base_url", "https://api.tokenclub.cc/v1").rstrip("/"),
                   cleanup, options.get("cleanup_whole_release", False), options.get("tmdb_read_token", "").strip(),
-                  path(options["anibridge_mappings"]) if options.get("anibridge_mappings") else None)
+                  path(options["anibridge_mappings"]) if options.get("anibridge_mappings") else None,
+                  options.get("kinoapi_key", "").strip())
 
 
 def read_override(values):
@@ -153,8 +156,10 @@ class Organizer:
         self.anime_mappings = None
         self.anime_titles = {}
         self.metadata_notice = ""
+        self.provider_notices = {}
         self.catalog_results = {}
-        self.catalog_next_request = 0.0
+        self.catalog_next_request = {}
+        self.kinoapi_lookups = 0
         if config and config.anibridge_mappings:
             try:
                 self.anime_mappings = load_anime_mappings(config.anibridge_mappings)
@@ -175,36 +180,65 @@ class Organizer:
     def resolve_release(self, release, now):
         episodes = unplaced_episodes(release)
         fallback = "Сезон не определён. Серии будут в папке сериала." if episodes else ""
+        filenames = tuple(entry.source.name for entry in release.entries if not entry.extra)
+        title_ids = self.anime_titles.get(title_key(release.title), ())
         if self.anime_mappings is not None and episodes:
-            entries = tuple(entry for entry in release.entries if not entry.extra)
             try:
-                placement = lookup_anime_episodes(self.anime_mappings, release.folder.name,
-                                                  (entry.source.name for entry in entries),
-                                                  episodes, title_ids=self.anime_titles.get(title_key(release.title), ()))
+                placement = lookup_anime_episodes(self.anime_mappings, release.folder.name, filenames,
+                                                  episodes, title_ids=title_ids)
             except AnimeMappingConflict:
                 return replace(release, warnings=(*release.warnings, "Найдено несколько несовместимых сопоставлений AniBridge.")), ""
             if placement is not None:
                 return apply_catalog(release, placement.season, placement.episodes), "Сезон подтверждён базой AniBridge."
         query = catalog_query(release, episodes)
-        if query is None or not self.config.tmdb_read_token:
-            return release, fallback
-        checked = self.catalog_results.get(query)
-        if (checked is None or now >= checked[0]) and now >= self.catalog_next_request:
-            self.catalog_next_request = now + max(15, self.config.interval)
+        if query is not None and self.config.tmdb_read_token:
+            value = self.lookup_catalog("TMDB", resolve_catalog, self.config.tmdb_read_token, query, now)
+            if value is not None:
+                return apply_catalog(release, value), "Данные подтверждены каталогом TMDB."
+        if self.config.kinoapi_key and (episodes or release.warnings == (MISSING_YEAR,)):
             try:
-                value = resolve_catalog(self.config.tmdb_read_token, query)
-            except (OSError, ValueError) as exc:
-                self.metadata_notice = f"TMDB недоступен ({type(exc).__name__}). Повторим позже."
-                self.catalog_next_request = now + max(60, self.config.interval)
-            else:
-                if len(self.catalog_results) >= 256:
-                    self.catalog_results.pop(next(iter(self.catalog_results)))
-                checked = (now + (86400 if value is not None else 3600), value)
-                self.catalog_results[query] = checked
-                self.metadata_notice = ""
-        if checked is None or now >= checked[0] or checked[1] is None:
-            return release, fallback
-        return apply_catalog(release, checked[1]), "Данные подтверждены каталогом TMDB."
+                anidb_id = release_anidb_id(release.folder.name, filenames, title_ids) if episodes else None
+            except AnimeMappingConflict as exc:
+                return replace(release, warnings=(*release.warnings, str(exc))), ""
+            if anidb_id is not None or query is not None:
+                kino_query = (release.kind, release.title, release.year, episodes, anidb_id)
+                result = self.lookup_catalog("KinoAPI", resolve_kinoapi, self.config.kinoapi_key, kino_query, now)
+                if result is not None:
+                    season_or_year, mapped = result
+                    if mapped is None or all(
+                        all(mapped[b] == mapped[a] + 1 for a, b in zip(entry.name.episodes, entry.name.episodes[1:]))
+                        for entry in release.entries if not entry.extra
+                    ):
+                        return apply_catalog(release, season_or_year, mapped), "Данные подтверждены каталогом KinoAPI."
+        return release, fallback
+
+    def lookup_catalog(self, provider, resolver, token, query, now):
+        key = (provider, query)
+        checked = self.catalog_results.get(key)
+        if checked is not None and now < checked[0]:
+            return checked[1]
+        if now < self.catalog_next_request.get(provider, 0):
+            return None
+        if provider == "KinoAPI":
+            if self.kinoapi_lookups >= 4:
+                return None
+            self.kinoapi_lookups += 1
+        else:
+            self.catalog_next_request[provider] = now + max(15, self.config.interval)
+        try:
+            value = resolver(token, query)
+        except (OSError, ValueError) as exc:
+            error = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
+            retry_after = exc.headers.get("Retry-After", "") if isinstance(exc, HTTPError) and exc.headers else ""
+            delay = int(retry_after) if retry_after.isascii() and retry_after.isdecimal() and len(retry_after) <= 8 else 0
+            self.provider_notices[provider] = f"{provider} недоступен ({error})."
+            self.catalog_next_request[provider] = now + max(60, self.config.interval, delay)
+            return None
+        self.provider_notices.pop(provider, None)
+        if len(self.catalog_results) >= 256 and key not in self.catalog_results:
+            self.catalog_results.pop(next(iter(self.catalog_results)))
+        self.catalog_results[key] = (now + (86400 if value is not None else 3600), value)
+        return value
 
     def import_failure(self, card, stamp, exc):
         key = (card.release.key, stamp)
@@ -217,6 +251,7 @@ class Organizer:
         self.report(f"{card.release.title}: {exc}")
 
     def scan(self, automatic=False):
+        self.kinoapi_lookups = 0
         config = self.config
         if not config or not config.inputs:
             self.scan_notice = self.setup_error or "Укажи входные папки в настройках аддона."
@@ -459,6 +494,7 @@ def render(app):
             f'<header><h1>Jellyfin Organizer</h1>{form("scan", "Сканировать")}</header>'
             f'<p>{mode} · {escape(app.scan_notice)}<br><small>{escape(app.notice)}</small></p>'
             + (f'<p class="warn">{escape(app.metadata_notice)}</p>' if app.metadata_notice else "")
+            + "".join(f'<p class="warn">{escape(notice)}</p>' for notice in app.provider_notices.values())
             + "".join(sections) + "</main></body></html>")
 
 
